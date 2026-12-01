@@ -2,12 +2,21 @@ name: Nikon Refurb Sniper
 
 on:
   schedule:
-    # Runs every 20 minutes, 24/7
+    # Runs every 20 minutes, 24/7 (note: GitHub Actions cron is best-effort under load)
     - cron: '*/20 * * * *'
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run (check live pages without sending Bark alerts or committing state.json)'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
+
+concurrency:
+  group: nikon-refurb-sniper
+  cancel-in-progress: false
 
 env:
   # Silences the Node.js 20 deprecation warning on GitHub runners
@@ -29,15 +38,15 @@ jobs:
       - name: Get latest Playwright version
         id: playwright-ver
         run: |
-          pip install playwright
-          echo "version=$(python -c 'import importlib.metadata; print(importlib.metadata.version("playwright"))')" >> $GITHUB_OUTPUT
+          pip install --quiet playwright
+          echo "version=$(python -c 'import importlib.metadata; print(importlib.metadata.version("playwright"))')" >> "$GITHUB_OUTPUT"
 
       - name: Cache Playwright browser
         id: cache-playwright
         uses: actions/cache@v4
         with:
           path: ~/.cache/ms-playwright
-          # Automatically busts the cache whenever Playwright releases a new version!
+          # Automatically busts the cache whenever Playwright releases a new version
           key: ${{ runner.os }}-playwright-chromium-${{ steps.playwright-ver.outputs.version }}
 
       - name: Install Playwright browser
@@ -49,17 +58,20 @@ jobs:
           fi
 
       - name: Run Nikon Sniper
+        id: run-sniper
         env:
           BARK_KEY: ${{ secrets.BARK_KEY }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
         run: python nikon_sniper.py
 
       - name: Save alert state to repository
+        if: always() && steps.run-sniper.outcome != 'skipped' && inputs.dry_run != true
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add state.json || true
           if ! git diff --staged --quiet; then
             git commit -m "Update sniper alert state [skip ci]"
-            git pull --rebase origin main
+            git pull --rebase --autostash origin main
             git push
           fi
