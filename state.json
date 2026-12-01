@@ -1,7 +1,21 @@
 {
   "banner_active": false,
   "items": {
-    "NIKKOR Z 70-200mm f/2.8 VR S (Refurb)": false,
-    "NIKKOR Z MC 105mm f/2.8 VR S (Refurb)": false
+    "NIKKOR Z 70-200mm f/2.8 VR S (Refurb)": {
+      "alerted": true,
+      "in_stock": true,
+      "last_alerted_price": 1919.95,
+      "price": 1919.95,
+      "sku": "20091B",
+      "url": "https://www.nikonusa.com/p/nikkor-z-70-200mm-f28-vr-s-refurbished/20091B"
+    },
+    "NIKKOR Z MC 105mm f/2.8 VR S (Refurb)": {
+      "alerted": false,
+      "in_stock": false,
+      "last_alerted_price": null,
+      "price": 839.95,
+      "sku": "20100Q",
+      "url": "https://www.nikonusa.com/p/nikkor-z-mc-105mm-f28-vr-s-refurbished/20100Q"
+    }
   }
 }
