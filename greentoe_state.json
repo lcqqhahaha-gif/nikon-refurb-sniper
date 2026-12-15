@@ -1,3 +1,18 @@
 {
-  "seen_deals": {}
+  "seen_deals": {
+    "a11i7000000k2wTAAQ": {
+      "alerted": true,
+      "alerted_at": "2026-12-15T02:15:18Z",
+      "category": "Photo > Cameras > Mirrorless Cameras",
+      "compare_at": 2898.0,
+      "gt_now_id": "a11i7000000k2wTAAQ",
+      "last_alerted_price": 2199.0,
+      "last_seen_at": "2026-12-15T02:15:18Z",
+      "model": "ILCE-7M5/B",
+      "name": "Sony a7 V Mirrorless Camera",
+      "price": 2199.0,
+      "savings_pct": 24,
+      "url": "https://www.greentoe.com/product/Sony_Sony_a7_V_Mirrorless_Camera_ILCE-7M5-B"
+    }
+  }
 }
