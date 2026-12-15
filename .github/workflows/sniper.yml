@@ -7,7 +7,11 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: 'Dry run (check live pages without sending Bark alerts or committing state.json)'
+        description: 'Dry run (check live catalog without sending Bark alerts or committing state.json)'
+        type: boolean
+        default: false
+      test_alert:
+        description: 'Send a test Bark notification without modifying state.json'
         type: boolean
         default: false
 
@@ -62,10 +66,11 @@ jobs:
         env:
           BARK_KEY: ${{ secrets.BARK_KEY }}
           DRY_RUN: ${{ inputs.dry_run || 'false' }}
+          TEST_ALERT: ${{ inputs.test_alert || 'false' }}
         run: python nikon_sniper.py
 
       - name: Save alert state to repository
-        if: always() && steps.run-sniper.outcome != 'skipped' && inputs.dry_run != true
+        if: always() && steps.run-sniper.outcome != 'skipped' && inputs.dry_run != true && inputs.test_alert != true
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
