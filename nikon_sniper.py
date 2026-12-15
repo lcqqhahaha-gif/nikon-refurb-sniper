@@ -6,36 +6,45 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 from typing import Any, Optional
 from playwright.sync_api import Page, TimeoutError as PlaywrightTimeoutError, sync_playwright
 
 # ================= CONFIGURATION =================
 BARK_KEY = os.environ.get("BARK_KEY", "").strip()
 REFURB_MAIN_URL = "https://www.nikonusa.com/refurbished-cameras"
-REFURB_CATALOG_URL = "https://www.nikonusa.com/refurbished-cameras?limit=100&offset=0"
+REFURB_CATALOG_BASE = "https://www.nikonusa.com/refurbished-cameras?limit=100&offset={offset}"
 STATE_FILE = "state.json"
 
-WATCHLIST = [
-    {
-        "name": "NIKKOR Z 70-200mm f/2.8 VR S (Refurb)",
-        "url": "https://www.nikonusa.com/p/nikkor-z-70-200mm-f28-vr-s-refurbished/20091B",
-        "match_keywords": ["nikkor z 70-200mm", "2.8"],
-        "max_price": 1950.00,
-    },
-    {
-        "name": "NIKKOR Z MC 105mm f/2.8 VR S (Refurb)",
-        "url": "https://www.nikonusa.com/p/nikkor-z-mc-105mm-f28-vr-s-refurbished/20100Q",
-        "match_keywords": ["nikkor z mc 105mm", "2.8"],
-        "max_price": 780.00,
-    },
+# Minimum drop required to trigger an individual/catalog price-drop alert
+MIN_DROP_DOLLARS = 15.0
+MIN_DROP_PERCENT = 3.0
+
+# Promo banner / page sale patterns (matches 10%, 15%, 20%, flash sales, extra savings, etc.)
+SALE_BANNER_PATTERNS = [
+    r"(?:extra|additional|take\s+an?\s+extra|save\s+an?\s+extra)\s+\d+%",
+    r"\d+%\s*off\s+(?:all\s+)?refurb",
+    r"refurbished\s+(?:flash\s+)?sale",
+    r"discount\s+applied\s+in\s+cart",
+    r"save\s+up\s+to\s+(?:\$[0-9,]+|\d+%)\s+on\s+refurb",
+    r"extra\s+\$[0-9,]+\s+off\s+refurb",
 ]
 
-SALE_KEYWORDS = [
-    "extra 10%",
-    "additional 10%",
-    "save an extra",
-    "10% off refurbished",
-    "discount applied in cart",
+# Non-camera sports optics to skip so alerts stay focused on cameras & lenses
+EXCLUDED_OPTICS_TERMS = [
+    "binocular",
+    "aculon",
+    "prostaff",
+    "monarch",
+    "trailblazer",
+    "sportstar",
+    "stabilized",
+    "rangefinder",
+    "coolshot",
+    "fieldscope",
+    "spotting scope",
+    "monocular",
+    "riflescope",
 ]
 
 BOT_BLOCK_MARKERS = [
@@ -43,6 +52,7 @@ BOT_BLOCK_MARKERS = [
     "you don't have permission to access",
     "attention required! | cloudflare",
     "verify you are human",
+    "worker threw exception",
     "pardon our interruption",
 ]
 
@@ -103,7 +113,7 @@ def send_push_alert(title: str, message: str, target_url: str, dry_run: bool = F
         data=json.dumps(payload).encode("utf-8"),
         headers={
             "Content-Type": "application/json; charset=utf-8",
-            "User-Agent": "NikonSniper/2.0",
+            "User-Agent": "NikonSniper/3.0",
         },
         method="POST",
     )
@@ -129,40 +139,20 @@ def send_push_alert(title: str, message: str, target_url: str, dry_run: bool = F
         return False
 
 
-def normalize_item_state(raw_value: Any) -> dict[str, Any]:
-    """Normalizes legacy boolean state entries into structured item state dicts."""
-    if isinstance(raw_value, dict):
-        return {
-            "in_stock": bool(raw_value.get("in_stock", False)),
-            "price": raw_value.get("price"),
-            "sku": raw_value.get("sku"),
-            "url": raw_value.get("url"),
-            "alerted": bool(raw_value.get("alerted", False)),
-            "last_alerted_price": raw_value.get("last_alerted_price"),
-        }
-    return {
-        "in_stock": bool(raw_value),
-        "price": None,
-        "sku": None,
-        "url": None,
-        "alerted": bool(raw_value),
-        "last_alerted_price": None,
-    }
-
-
 def load_state() -> dict[str, Any]:
     if os.path.exists(STATE_FILE):
         try:
             with open(STATE_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            raw_items = data.get("items", {})
-            return {
-                "banner_active": bool(data.get("banner_active", False)),
-                "items": {k: normalize_item_state(v) for k, v in raw_items.items()},
-            }
+            if isinstance(data, dict):
+                return {
+                    "banner_active": bool(data.get("banner_active", False)),
+                    "banner_signature": data.get("banner_signature"),
+                    "catalog": data.get("catalog", {}) if isinstance(data.get("catalog"), dict) else {},
+                }
         except Exception as e:
             log_error(f"Failed to load {STATE_FILE}, starting fresh: {e}")
-    return {"banner_active": False, "items": {}}
+    return {"banner_active": False, "banner_signature": None, "catalog": {}}
 
 
 def save_state(state: dict[str, Any]) -> None:
@@ -171,30 +161,33 @@ def save_state(state: dict[str, Any]) -> None:
         f.write("\n")
 
 
-def parse_price_value(raw: Any) -> Optional[float]:
-    """Parses a numeric or formatted dollar price like '$1,919.95' or 1919.95."""
-    if isinstance(raw, (int, float)):
-        return float(raw) if raw > 0 else None
+def extract_prices(raw: str) -> list[float]:
+    """Extracts all dollar prices like $1,919.95 or $839.95 from a price snippet."""
     if not isinstance(raw, str):
-        return None
-    match = re.search(r"\$?\s*([0-9]{1,3}(?:,[0-9]{3})*(?:\.[0-9]{2})|[0-9]+(?:\.[0-9]{2})?)", raw)
-    if not match:
-        return None
-    try:
-        value = float(match.group(1).replace(",", ""))
-        return value if value > 0 else None
-    except ValueError:
-        return None
+        return []
+    matches = re.findall(r"\$\s*([0-9]{1,3}(?:,[0-9]{3})+(?:\.[0-9]{2})?|[0-9]+(?:\.[0-9]{2})?)", raw)
+    prices: list[float] = []
+    for m in matches:
+        try:
+            val = float(m.replace(",", ""))
+            if val > 0:
+                prices.append(val)
+        except ValueError:
+            continue
+    return prices
+
+
+def format_price(value: float) -> str:
+    return f"${value:,.0f}" if abs(value - round(value)) < 0.005 else f"${value:,.2f}"
 
 
 def check_page_health(url: str, status: Optional[int], title: str, body_lower: str) -> Optional[str]:
-    """Returns an error string if the page failed HTTP status, 404'd, or hit an anti-bot block."""
     if status is None:
         return f"No HTTP response received for {url}"
     if status == 404:
         return f"HTTP 404 Not Found for {url} (title={title!r})"
-    if status in (403, 429, 503):
-        return f"HTTP {status} possible anti-bot/rate-limit block for {url} (title={title!r})"
+    if status in (403, 429, 500, 502, 503):
+        return f"HTTP {status} possible anti-bot/server error for {url} (title={title!r})"
     if status >= 400:
         return f"HTTP {status} error for {url} (title={title!r})"
     for marker in BOT_BLOCK_MARKERS:
@@ -209,7 +202,6 @@ def check_page_health(url: str, status: Optional[int], title: str, body_lower: s
 
 
 def goto_with_retry(page: Page, url: str, attempts: int = 2) -> Optional[int]:
-    """Navigates to URL with one retry on timeout and returns the HTTP status code."""
     last_exc: Optional[Exception] = None
     for attempt in range(1, attempts + 1):
         try:
@@ -224,20 +216,44 @@ def goto_with_retry(page: Page, url: str, attempts: int = 2) -> Optional[int]:
 
 
 def canonical_buy_url(href: str) -> str:
-    """Converts a relative or /overview product link into a direct buy page URL."""
     full = urllib.parse.urljoin("https://www.nikonusa.com", href.split("#")[0].split("?")[0])
     if full.endswith("/overview"):
         full = full[: -len("/overview")]
     return full
 
 
-def inspect_refurb_catalog(page: Page) -> tuple[bool, Optional[str], list[dict[str, Any]]]:
-    """
-    Loads the Nikon USA Refurbished catalog page.
-    Returns (ok, matched_sale_keyword, catalog_products).
-    """
-    print(f"Checking refurbished catalog: {REFURB_CATALOG_URL}")
-    status = goto_with_retry(page, REFURB_CATALOG_URL)
+def extract_sku_from_url(url: str) -> str:
+    clean = url.rstrip("/")
+    return clean.rsplit("/", 1)[-1]
+
+
+def is_excluded_optic(name: str, url: str) -> bool:
+    haystack = f"{name} {url}".lower()
+    return any(term in haystack for term in EXCLUDED_OPTICS_TERMS)
+
+
+def detect_sale_banner(promo_messages: list[str], body_text: str) -> Optional[str]:
+    """Checks all promo banner slides and page body for refurbished sale announcements."""
+    # Check promo banner messages first (cleanest signal)
+    for msg in promo_messages:
+        msg_lower = msg.lower()
+        for pattern in SALE_BANNER_PATTERNS:
+            if re.search(pattern, msg_lower):
+                return msg.strip()
+
+    # Also check visible body text in case Nikon puts the sale in a hero banner
+    body_lower = body_text.lower()
+    for pattern in SALE_BANNER_PATTERNS:
+        m = re.search(pattern, body_lower)
+        if m:
+            return m.group(0).strip()
+    return None
+
+
+def fetch_catalog_page(page: Page, offset: int) -> tuple[bool, list[str], str, list[dict[str, Any]]]:
+    url = REFURB_CATALOG_BASE.format(offset=offset)
+    print(f"Checking refurbished catalog: {url}")
+    status = goto_with_retry(page, url)
     try:
         page.wait_for_selector('[class*="ProductTile_container"]', timeout=12000)
     except PlaywrightTimeoutError:
@@ -248,23 +264,17 @@ def inspect_refurb_catalog(page: Page) -> tuple[bool, Optional[str], list[dict[s
     body_text = page.inner_text("body")
     body_lower = body_text.lower()
 
-    health_error = check_page_health(REFURB_CATALOG_URL, status, title, body_lower)
+    health_error = check_page_health(url, status, title, body_lower)
     if health_error:
         log_error(health_error)
-        return False, None, []
+        return False, [], "", []
 
-    # Collect ALL promo banner carousel messages (including inactive slides hidden from inner_text)
     promo_messages = page.eval_on_selector_all(
         '[data-testid="promo-message"]',
         "els => els.map(e => (e.textContent || '').trim()).filter(Boolean)",
     )
-    print(f"Promo banner messages: {promo_messages}")
 
-    combined_promo_text = ("\n".join(promo_messages) + "\n" + body_text).lower()
-    matched_keyword = next((kw for kw in SALE_KEYWORDS if kw in combined_promo_text), None)
-    print(f"Matched sale keyword on refurb page: {matched_keyword}")
-
-    catalog_products = page.eval_on_selector_all(
+    raw_tiles = page.eval_on_selector_all(
         '[class*="ProductTile_container"]',
         """tiles => tiles.map(tile => {
             const link = tile.querySelector('a[href*="/p/"]');
@@ -273,166 +283,53 @@ def inspect_refurb_catalog(page: Page) -> tuple[bool, Optional[str], list[dict[s
             return {
                 name: nameEl ? nameEl.textContent.trim() : '',
                 href: link ? link.getAttribute('href') : '',
-                price_text: priceEl ? priceEl.textContent.trim() : '',
+                price_text: priceEl ? priceEl.innerText.trim() : '',
+                tile_text: (tile.innerText || '').trim(),
             };
         }).filter(item => item.href)""",
     )
-    for prod in catalog_products:
-        prod["url"] = canonical_buy_url(prod["href"])
-        prod["price"] = parse_price_value(prod["price_text"])
 
-    print(f"Catalog tiles loaded: {len(catalog_products)}")
-    if not catalog_products:
-        log_error(
-            f"Refurbished catalog returned 0 product tiles (HTTP {status}, title={title!r}); "
-            "possible DOM selector drift or blocked content."
-        )
-        return False, matched_keyword, []
-
-    return True, matched_keyword, catalog_products
-
-
-def discover_catalog_match(item: dict[str, Any], catalog_products: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
-    """Finds a matching live listing on /refurbished-cameras in case Nikon rotates refurb SKU suffixes."""
-    keywords = [kw.lower() for kw in item.get("match_keywords", [])]
-    if not keywords:
-        return None
-    for prod in catalog_products:
-        haystack = f"{prod.get('name', '')} {prod.get('url', '')}".lower()
-        if all(kw in haystack for kw in keywords):
-            return prod
-    return None
-
-
-def extract_product_json_ld(page: Page) -> Optional[dict[str, Any]]:
-    """Extracts the schema.org Product JSON-LD object from the product page."""
-    raw_scripts = page.eval_on_selector_all(
-        'script[type="application/ld+json"]',
-        "els => els.map(e => e.textContent || '')",
-    )
-    for raw in raw_scripts:
-        try:
-            parsed = json.loads(raw)
-        except json.JSONDecodeError:
+    products: list[dict[str, Any]] = []
+    for tile in raw_tiles:
+        buy_url = canonical_buy_url(tile["href"])
+        sku = extract_sku_from_url(buy_url)
+        price_vals = extract_prices(tile["price_text"])
+        if not price_vals:
             continue
-        candidates = parsed if isinstance(parsed, list) else [parsed]
-        for obj in candidates:
-            if isinstance(obj, dict) and obj.get("@type") == "Product":
-                return obj
-    return None
+        current_price = min(price_vals)
+        compare_at = max(price_vals) if len(price_vals) >= 2 and max(price_vals) > current_price else None
 
-
-def inspect_product_page(page: Page, target_url: str) -> dict[str, Any]:
-    """
-    Loads a Nikon USA refurbished product page and extracts verified price, stock status, and SKU.
-    Combines schema.org JSON-LD with live hydrated DOM price/CTA button checks.
-    """
-    status = goto_with_retry(page, target_url)
-    try:
-        page.wait_for_selector(
-            '[class*="AddToCart_add-to-cart"] button, [data-testid="brow-product-price"]',
-            timeout=12000,
-        )
-    except PlaywrightTimeoutError:
-        pass
-    page.wait_for_timeout(1500)
-
-    title = page.title()
-    body_text = page.inner_text("body")
-    body_lower = body_text.lower()
-
-    health_error = check_page_health(target_url, status, title, body_lower)
-    if health_error:
-        return {"ok": False, "error": health_error}
-
-    # 1. Extract structured JSON-LD Product data
-    json_ld = extract_product_json_ld(page)
-    ld_price: Optional[float] = None
-    ld_in_stock: Optional[bool] = None
-    sku: Optional[str] = None
-    if json_ld:
-        sku = json_ld.get("sku")
-        offers = json_ld.get("offers")
-        if isinstance(offers, list) and offers:
-            offers = offers[0]
-        if isinstance(offers, dict):
-            ld_price = parse_price_value(offers.get("price"))
-            avail = str(offers.get("availability", "")).lower()
-            if "instock" in avail:
-                ld_in_stock = True
-            elif "outofstock" in avail or "soldout" in avail or "discontinued" in avail:
-                ld_in_stock = False
-
-    # 2. Extract live hydrated DOM signals (CTA button, price, SKU)
-    dom_info = page.evaluate(
-        """() => {
-            const btn = document.querySelector('[class*="AddToCart_add-to-cart"] button');
-            const priceEl =
-                document.querySelector('[class*="ProductInformation_price"]') ||
-                document.querySelector('[data-testid="brow-product-price"]');
-            const skuEl = document.querySelector('[data-testid="product-number"]');
-            return {
-                cta_text: btn ? btn.textContent.trim() : null,
-                cta_disabled: btn ? Boolean(btn.disabled) : null,
-                price_text: priceEl ? priceEl.textContent.trim() : null,
-                sku_text: skuEl ? skuEl.textContent.trim() : null,
-            };
-        }"""
-    )
-
-    dom_price = parse_price_value(dom_info.get("price_text"))
-    cta_text = (dom_info.get("cta_text") or "").lower()
-    cta_disabled = dom_info.get("cta_disabled")
-
-    dom_in_stock: Optional[bool] = None
-    if cta_text:
-        if "add to cart" in cta_text and not cta_disabled:
-            dom_in_stock = True
-        elif "out of stock" in cta_text or "notify" in cta_text or cta_disabled:
-            dom_in_stock = False
-
-    if not sku and dom_info.get("sku_text"):
-        sku_match = re.search(r"Product\s+([A-Za-z0-9-]+)", dom_info["sku_text"])
-        if sku_match:
-            sku = sku_match.group(1)
-
-    # Prefer live DOM CTA over SSR JSON-LD if they ever disagree (SSR can be briefly cached)
-    if dom_in_stock is not None and ld_in_stock is not None and dom_in_stock != ld_in_stock:
-        print(
-            f"  [WARN] Stock mismatch on {target_url}: DOM CTA={dom_in_stock} "
-            f"({dom_info.get('cta_text')!r}, disabled={cta_disabled}) vs JSON-LD={ld_in_stock}. "
-            "Trusting live DOM CTA."
+        tile_lower = tile["tile_text"].lower()
+        has_sale_badge = bool(
+            compare_at
+            or re.search(r"save\s+\$[0-9,]+|instant\s+savings|\d+%\s*off|on\s+sale", tile_lower)
         )
 
-    in_stock = dom_in_stock if dom_in_stock is not None else ld_in_stock
-    current_price = dom_price if dom_price is not None else ld_price
+        products.append(
+            {
+                "sku": sku,
+                "name": tile["name"] or sku,
+                "url": buy_url,
+                "price": current_price,
+                "compare_at": compare_at,
+                "has_sale_badge": has_sale_badge,
+            }
+        )
 
-    if in_stock is None or current_price is None:
-        return {
-            "ok": False,
-            "error": (
-                f"Failed to parse product data on {target_url} "
-                f"(price={current_price}, in_stock={in_stock}, "
-                f"dom_info={dom_info}, has_json_ld={json_ld is not None})"
-            ),
-        }
-
-    return {
-        "ok": True,
-        "url": page.url,
-        "sku": sku,
-        "price": current_price,
-        "in_stock": in_stock,
-        "cta_text": dom_info.get("cta_text"),
-    }
+    return True, promo_messages, body_text, products
 
 
-def check_nikon(dry_run: bool = False) -> int:
+def check_nikon(dry_run: bool = False, test_alert: bool = False) -> int:
     state = load_state()
-    print(f"Loaded initial state: {json.dumps(state)}")
-
+    catalog_state: dict[str, Any] = state["catalog"]
+    is_initial_seed = len(catalog_state) == 0
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     errors: list[str] = []
-    catalog_products: list[dict[str, Any]] = []
+
+    print(
+        f"Loaded state: banner_active={state.get('banner_active')}, "
+        f"tracked_skus={len(catalog_state)}"
+    )
 
     launch_kwargs: dict[str, Any] = {
         "headless": True,
@@ -444,6 +341,10 @@ def check_nikon(dry_run: bool = False) -> int:
     custom_exec = os.environ.get("PLAYWRIGHT_EXECUTABLE_PATH", "").strip()
     if custom_exec:
         launch_kwargs["executable_path"] = custom_exec
+
+    all_products_by_sku: dict[str, dict[str, Any]] = {}
+    promo_messages: list[str] = []
+    first_body_text = ""
 
     with sync_playwright() as p:
         browser = p.chromium.launch(**launch_kwargs)
@@ -462,126 +363,180 @@ def check_nikon(dry_run: bool = False) -> int:
         )
         page = context.new_page()
 
-        # 1. Check Main Refurbished Catalog & Promo Banner
         try:
-            catalog_ok, matched_keyword, catalog_products = inspect_refurb_catalog(page)
-            if not catalog_ok:
-                errors.append("Failed to load Nikon USA refurbished catalog cleanly.")
-            else:
-                if matched_keyword and not state.get("banner_active"):
-                    sent = send_push_alert(
-                        title="NIKON 10% REFURB SALE LIVE!",
-                        message=(
-                            f"Detected '{matched_keyword}' on Nikon USA Refurbished page. "
-                            "Tap to open!"
-                        ),
-                        target_url=REFURB_MAIN_URL,
-                        dry_run=dry_run,
-                    )
-                    if sent:
-                        state["banner_active"] = True
-                    else:
-                        errors.append("Failed to deliver promo banner Bark alert.")
-                elif not matched_keyword:
-                    state["banner_active"] = False
+            ok, promo_messages, first_body_text, page_products = fetch_catalog_page(page, offset=0)
+            if not ok:
+                browser.close()
+                return 1
+            for prod in page_products:
+                all_products_by_sku[prod["sku"]] = prod
+
+            # Paginate if catalog ever exceeds 100 items during a large restock
+            if len(page_products) >= 100:
+                ok2, _, _, page2_products = fetch_catalog_page(page, offset=100)
+                if ok2:
+                    for prod in page2_products:
+                        all_products_by_sku[prod["sku"]] = prod
         except Exception as e:
-            msg = f"Exception checking refurbished catalog: {e}"
-            log_error(msg)
-            errors.append(msg)
-
-        # 2. Check Specific Watchlist Items for Stock + Price Drop
-        for item in WATCHLIST:
-            item_key = item["name"]
-            prev_state = normalize_item_state(state["items"].get(item_key, False))
-            target_url = item["url"]
-
-            # Dynamic SKU discovery: if the lens appears on /refurbished-cameras under a newer SKU, follow it
-            catalog_match = discover_catalog_match(item, catalog_products)
-            if catalog_match and catalog_match["url"] != target_url:
-                print(
-                    f"Discovered updated catalog URL for {item_key}: "
-                    f"{catalog_match['url']} (configured: {target_url})"
-                )
-                target_url = catalog_match["url"]
-
-            try:
-                print(f"Checking item: {item_key} -> {target_url}")
-                result = inspect_product_page(page, target_url)
-                if not result["ok"]:
-                    log_error(f"{item_key}: {result['error']}")
-                    errors.append(f"{item_key}: {result['error']}")
-                    continue
-
-                in_stock = result["in_stock"]
-                current_price = result["price"]
-                sku = result["sku"]
-                resolved_url = result["url"]
-                print(
-                    f" -> SKU: {sku}, In stock: {in_stock} (CTA: {result.get('cta_text')!r}), "
-                    f"Current price: ${current_price:.2f} (Target <= ${item['max_price']:.2f})"
-                )
-
-                new_item_state = {
-                    "in_stock": in_stock,
-                    "price": current_price,
-                    "sku": sku,
-                    "url": resolved_url,
-                    "alerted": prev_state["alerted"],
-                    "last_alerted_price": prev_state["last_alerted_price"],
-                }
-
-                if in_stock and current_price <= item["max_price"]:
-                    prev_alerted = prev_state["alerted"]
-                    last_alerted_price = prev_state["last_alerted_price"]
-                    is_price_drop = (
-                        prev_alerted
-                        and last_alerted_price is not None
-                        and current_price < last_alerted_price - 0.005
-                    )
-
-                    if not prev_alerted or is_price_drop:
-                        if is_price_drop:
-                            alert_title = f"PRICE DROP: ${current_price:.2f}"
-                            alert_body = (
-                                f"{item_key} dropped from ${last_alerted_price:.2f} to "
-                                f"${current_price:.2f} (Target <= ${item['max_price']:.2f})!"
-                            )
-                        else:
-                            alert_title = f"IN STOCK: ${current_price:.2f}"
-                            alert_body = (
-                                f"{item_key} is in stock at ${current_price:.2f} "
-                                f"(Target <= ${item['max_price']:.2f})!"
-                            )
-
-                        sent = send_push_alert(
-                            title=alert_title,
-                            message=alert_body,
-                            target_url=resolved_url,
-                            dry_run=dry_run,
-                        )
-                        if sent:
-                            new_item_state["alerted"] = True
-                            new_item_state["last_alerted_price"] = current_price
-                        else:
-                            errors.append(f"Failed to deliver Bark alert for {item_key}.")
-                else:
-                    new_item_state["alerted"] = False
-                    new_item_state["last_alerted_price"] = None
-
-                state["items"][item_key] = new_item_state
-
-            except Exception as e:
-                msg = f"Exception checking {item_key}: {e}"
-                log_error(msg)
-                errors.append(msg)
+            log_error(f"Exception checking Nikon refurbished catalog: {e}")
+            browser.close()
+            return 1
 
         browser.close()
 
+    print(f"Promo banner messages: {promo_messages}")
+    print(f"Total catalog tiles parsed: {len(all_products_by_sku)}")
+    if not all_products_by_sku:
+        log_error("Refurbished catalog returned 0 priced product tiles; possible DOM selector drift.")
+        return 1
+
+    # Filter out binoculars / rangefinders / fieldscopes
+    camera_lens_products = [
+        prod for prod in all_products_by_sku.values() if not is_excluded_optic(prod["name"], prod["url"])
+    ]
+    print(f"Cameras & lenses tracked: {len(camera_lens_products)}")
+
+    if test_alert:
+        sample = ", ".join(f"{p['name']} ({format_price(p['price'])})" for p in camera_lens_products[:3])
+        sent = send_push_alert(
+            title=f"[TEST] Nikon Refurb Monitor Active ({len(camera_lens_products)} items)",
+            message=f"Watching all Nikon refurb cameras & lenses for sales/price drops. Sample: {sample}",
+            target_url=REFURB_MAIN_URL,
+            dry_run=dry_run,
+        )
+        return 0 if sent else 1
+
+    # 1. Check storewide promo / refurbished sale banner
+    matched_sale_banner = detect_sale_banner(promo_messages, first_body_text)
+    print(f"Matched sale banner: {matched_sale_banner}")
+
+    if matched_sale_banner:
+        banner_sig = matched_sale_banner.lower()
+        if not state.get("banner_active") or state.get("banner_signature") != banner_sig:
+            sent = send_push_alert(
+                title="NIKON REFURB SALE LIVE!",
+                message=f"Promo detected on Nikon USA Refurbished: '{matched_sale_banner}'. Tap to browse deals!",
+                target_url=REFURB_MAIN_URL,
+                dry_run=dry_run,
+            )
+            if sent:
+                state["banner_active"] = True
+                state["banner_signature"] = banner_sig
+            else:
+                errors.append("Failed to deliver promo banner Bark alert.")
+    else:
+        state["banner_active"] = False
+        state["banner_signature"] = None
+
+    # 2. Detect price drops or explicit sale badges across ALL refurbished cameras & lenses
+    sale_hits: list[dict[str, Any]] = []
+
+    for prod in camera_lens_products:
+        sku = prod["sku"]
+        name = prod["name"]
+        price = prod["price"]
+        compare_at = prod["compare_at"]
+        has_sale_badge = prod["has_sale_badge"]
+        url = prod["url"]
+
+        prev = catalog_state.get(sku)
+        prev_price = prev.get("price") if isinstance(prev, dict) else None
+        prev_alerted_price = prev.get("alerted_sale_price") if isinstance(prev, dict) else None
+
+        dropped_from_baseline = False
+        drop_amt = 0.0
+        drop_pct = 0.0
+        if isinstance(prev_price, (int, float)) and price < prev_price:
+            drop_amt = prev_price - price
+            drop_pct = (drop_amt / prev_price) * 100.0
+            if drop_amt >= MIN_DROP_DOLLARS and drop_pct >= MIN_DROP_PERCENT:
+                dropped_from_baseline = True
+
+        # Check explicit on-sale badge / strikethrough price (works even for brand-new restocks)
+        new_badge_sale = has_sale_badge and (
+            prev_alerted_price is None or price < prev_alerted_price - 0.005
+        )
+        new_price_drop = dropped_from_baseline and (
+            prev_alerted_price is None or price < prev_alerted_price - 0.005
+        )
+
+        if new_price_drop or new_badge_sale:
+            ref_price = compare_at if (compare_at and compare_at > price) else prev_price
+            ref_pct = round(((ref_price - price) / ref_price) * 100) if (ref_price and ref_price > price) else None
+            sale_hits.append(
+                {
+                    "sku": sku,
+                    "name": name,
+                    "url": url,
+                    "price": price,
+                    "ref_price": ref_price,
+                    "ref_pct": ref_pct,
+                    "reason": "price_drop" if new_price_drop else "sale_badge",
+                }
+            )
+
+        # Update catalog entry (keep highest non-sale baseline? No, track latest seen price;
+        # clear alerted_sale_price if price rises back up so future drops alert again)
+        next_alerted_price = prev_alerted_price
+        if isinstance(prev_alerted_price, (int, float)) and price > prev_alerted_price + 0.005:
+            next_alerted_price = None
+
+        catalog_state[sku] = {
+            "name": name,
+            "price": price,
+            "compare_at": compare_at,
+            "url": url,
+            "alerted_sale_price": next_alerted_price,
+            "last_seen_at": now_iso,
+        }
+
+    if is_initial_seed:
+        print(f"Initial catalog baseline seeded with {len(camera_lens_products)} cameras & lenses.")
+
+    if sale_hits:
+        # Sort biggest % or $ savings first
+        sale_hits.sort(
+            key=lambda x: ((x["ref_pct"] or 0), ((x["ref_price"] or x["price"]) - x["price"])),
+            reverse=True,
+        )
+        if len(sale_hits) == 1:
+            hit = sale_hits[0]
+            pct_str = f" (-{hit['ref_pct']}%)" if hit["ref_pct"] else ""
+            was_str = f" (was {format_price(hit['ref_price'])})" if hit["ref_price"] else ""
+            alert_title = f"NIKON REFURB DROP: {format_price(hit['price'])}{pct_str}"
+            alert_body = f"{hit['name']} dropped to {format_price(hit['price'])}{was_str}. Tap to view!"
+            target_url = hit["url"]
+        else:
+            lines = []
+            for hit in sale_hits[:5]:
+                pct_str = f" (-{hit['ref_pct']}%)" if hit["ref_pct"] else ""
+                was_str = f" from {format_price(hit['ref_price'])}" if hit["ref_price"] else ""
+                lines.append(f"• {hit['name']}: {format_price(hit['price'])}{was_str}{pct_str}")
+            if len(sale_hits) > 5:
+                lines.append(f"+ {len(sale_hits) - 5} more on sale")
+            alert_title = f"NIKON REFURB SALE: {len(sale_hits)} price drops!"
+            alert_body = "\n".join(lines)
+            target_url = REFURB_MAIN_URL
+
+        sent = send_push_alert(
+            title=alert_title,
+            message=alert_body,
+            target_url=target_url,
+            dry_run=dry_run,
+        )
+        if sent:
+            for hit in sale_hits:
+                catalog_state[hit["sku"]]["alerted_sale_price"] = hit["price"]
+        else:
+            errors.append("Failed to deliver catalog price-drop Bark alert.")
+    else:
+        print("No new Nikon refurbished price drops or sale badges detected.")
+
     if dry_run:
-        print(f"[DRY RUN] Would save final state: {json.dumps(state)}")
+        print(f"[DRY RUN] Would save state with {len(catalog_state)} tracked SKUs.")
     else:
         save_state(state)
-        print(f"Saved final state: {json.dumps(state)}")
+        print(f"Saved state with {len(catalog_state)} tracked SKUs.")
 
     if errors:
         log_error(f"Run completed with {len(errors)} error(s): " + " | ".join(errors))
@@ -590,15 +545,21 @@ def check_nikon(dry_run: bool = False) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Nikon USA Refurbished inventory & price sniper")
+    parser = argparse.ArgumentParser(description="Nikon USA Refurbished catalog-wide sale sniper")
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Check live pages and print alerts without sending Bark notifications or writing state.json",
+        help="Check live catalog without sending Bark notifications or writing state.json",
+    )
+    parser.add_argument(
+        "--test-alert",
+        action="store_true",
+        help="Send a test Bark notification without changing state.json",
     )
     args = parser.parse_args()
     dry_run = args.dry_run or os.environ.get("DRY_RUN", "").lower() in ("1", "true", "yes")
-    return check_nikon(dry_run=dry_run)
+    test_alert = args.test_alert or os.environ.get("TEST_ALERT", "").lower() in ("1", "true", "yes")
+    return check_nikon(dry_run=dry_run, test_alert=test_alert)
 
 
 if __name__ == "__main__":
