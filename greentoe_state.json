@@ -35,12 +35,26 @@
       "compare_at": 2599.0,
       "gt_now_id": "a11i7000000njOzAAI",
       "last_alerted_price": 1999.0,
-      "last_seen_at": "2026-12-16T09:42:54Z",
+      "last_seen_at": "2026-12-16T19:47:10Z",
       "model": "7084C002",
       "name": "Canon EOS R6 Mark III Mirrorless Camera",
       "price": 1999.0,
       "savings_pct": 23,
       "url": "https://www.greentoe.com/product/Canon_Canon_EOS_R6_Mark_III_Mirrorless_Camera_7084C002"
+    },
+    "a11i7000000o6i9AAA": {
+      "alerted": true,
+      "alerted_at": "2026-12-16T19:47:10Z",
+      "category": "Photo > Cameras > Mirrorless Cameras",
+      "compare_at": 3899.0,
+      "gt_now_id": "a11i7000000o6i9AAA",
+      "last_alerted_price": 2999.0,
+      "last_seen_at": "2026-12-16T19:47:10Z",
+      "model": "6536C002",
+      "name": "Canon EOS R5 Mark II Mirrorless Camera",
+      "price": 2999.0,
+      "savings_pct": 23,
+      "url": "https://www.greentoe.com/product/Canon_Canon_EOS_R5_Mark_II_Mirrorless_Camera_6536C002"
     }
   }
 }
