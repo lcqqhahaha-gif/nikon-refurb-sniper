@@ -35,7 +35,7 @@
       "compare_at": 2599.0,
       "gt_now_id": "a11i7000000njOzAAI",
       "last_alerted_price": 1999.0,
-      "last_seen_at": "2026-12-18T14:46:58Z",
+      "last_seen_at": "2026-12-18T19:30:21Z",
       "model": "7084C002",
       "name": "Canon EOS R6 Mark III Mirrorless Camera",
       "price": 1999.0,
@@ -49,12 +49,26 @@
       "compare_at": 3899.0,
       "gt_now_id": "a11i7000000o6i9AAA",
       "last_alerted_price": 2999.0,
-      "last_seen_at": "2026-12-18T14:46:58Z",
+      "last_seen_at": "2026-12-18T19:30:21Z",
       "model": "6536C002",
       "name": "Canon EOS R5 Mark II Mirrorless Camera",
       "price": 2999.0,
       "savings_pct": 23,
       "url": "https://www.greentoe.com/product/Canon_Canon_EOS_R5_Mark_II_Mirrorless_Camera_6536C002"
+    },
+    "a11i7000000seEzAAI": {
+      "alerted": true,
+      "alerted_at": "2026-12-18T19:30:21Z",
+      "category": "Photo > Camera Lenses > Mirrorless System Lenses",
+      "compare_at": 1049.0,
+      "gt_now_id": "a11i7000000seEzAAI",
+      "last_alerted_price": 849.0,
+      "last_seen_at": "2026-12-18T19:30:21Z",
+      "model": "6535C002",
+      "name": "Canon RF 28-70mm f/2.8 IS STM Lens (Canon RF)",
+      "price": 849.0,
+      "savings_pct": 19,
+      "url": "https://www.greentoe.com/product/Canon_Canon_RF_28-70mm_f-2-8_IS_STM_Lens__Canon_RF__6535C002"
     }
   }
 }
